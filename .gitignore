@@ -1,0 +1,17 @@
+# Environment
+.venv/
+.env
+
+# Python
+__pycache__/
+*.pyc
+
+# Scrapy
+.scrapy/
+
+# IDE
+.vscode/
+.idea/
+
+# commands file
+commands.sh
