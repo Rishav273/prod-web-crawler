@@ -1,21 +1,25 @@
-
 import os
-import sys
+import re
 import time
 import asyncio
 import hashlib
 import logging
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urldefrag
 
 import scrapy
-import psycopg
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from psycopg_pool import AsyncConnectionPool
 from scrapy.crawler import CrawlerProcess
-from scrapy.exceptions import IgnoreRequest
-from scrapy_playwright.handler import ScrapyPlaywrightDownloadHandler
+from scrapy.downloadermiddlewares.redirect import (
+    MetaRefreshMiddleware,
+    RedirectMiddleware,
+)
+from scrapy.exceptions import DropItem, IgnoreRequest
 from w3lib.url import canonicalize_url
 
 
@@ -30,18 +34,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s"
 )
 
-def get_seed_urls():
-    with psycopg.connect(DB_CONNECTION_STRING) as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT source_url
-                FROM crawl_sources
-                WHERE enabled = TRUE
-                ORDER BY id;
-            """)
-
-            return [row[0] for row in cursor.fetchall()]
-
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
     "port": int(os.getenv("DB_PORT", 5432)),
@@ -50,16 +42,13 @@ DB_CONFIG = {
     "password": os.getenv("DB_PASSWORD"),
 }
 
-DB_CONNECTION_STRING = (
-    f"host={os.getenv('DB_HOST', 'localhost')} "
-    f"port={os.getenv('DB_PORT', '5432')} "
-    f"dbname={os.getenv('DB_NAME', 'crawler_db')} "
-    f"user={os.getenv('DB_USER', 'crawler')} "
-    f"password={os.getenv('DB_PASSWORD')}"
+DB_POOL_MIN_SIZE = int(os.getenv("DB_POOL_MIN_SIZE", 1))
+DB_POOL_MAX_SIZE = int(os.getenv("DB_POOL_MAX_SIZE", 10))
+DB_POOL_TIMEOUT_SECONDS = float(
+    os.getenv("DB_POOL_TIMEOUT_SECONDS", 10)
 )
 
-
-SEED_URLS = get_seed_urls()
+CONCURRENT_REQUESTS = int(os.getenv("CONCURRENT_REQUESTS", 4))
 
 MAX_PAGES_PER_RUN = int(os.getenv("MAX_PAGES_PER_RUN", 500))
 MAX_PAGES_PER_DOMAIN = int(os.getenv("MAX_PAGES_PER_DOMAIN", 200))
@@ -69,6 +58,27 @@ DOMAIN_DELAY_SECONDS = float(os.getenv("DOMAIN_DELAY_SECONDS", 5))
 FRONTIER_POLL_SECONDS = float(os.getenv("FRONTIER_POLL_SECONDS", 2))
 IDLE_SHUTDOWN_SECONDS = int(os.getenv("IDLE_SHUTDOWN_SECONDS", 20))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", 2))
+
+RETRY_BASE_DELAY_SECONDS = int(
+    os.getenv("RETRY_BASE_DELAY_SECONDS", 10)
+)
+MAX_RETRY_BACKOFF_SECONDS = int(
+    os.getenv("MAX_RETRY_BACKOFF_SECONDS", 3600)
+)
+
+DOMAIN_ERROR_COOLDOWN_BASE_SECONDS = float(
+    os.getenv("DOMAIN_ERROR_COOLDOWN_BASE_SECONDS", 10)
+)
+DOMAIN_ERROR_COOLDOWN_MAX_SECONDS = float(
+    os.getenv("DOMAIN_ERROR_COOLDOWN_MAX_SECONDS", 300)
+)
+
+LEASE_DURATION_SECONDS = int(
+    os.getenv("LEASE_DURATION_SECONDS", 300)
+)
+LEASE_RECOVERY_INTERVAL_SECONDS = int(
+    os.getenv("LEASE_RECOVERY_INTERVAL_SECONDS", 60)
+)
 
 ENABLE_PLAYWRIGHT = (
     os.getenv("ENABLE_PLAYWRIGHT", "true").lower() == "true"
@@ -82,8 +92,12 @@ PLAYWRIGHT_MAX_PAGES_PER_CONTEXT = int(
     os.getenv("PLAYWRIGHT_MAX_PAGES_PER_CONTEXT", 2)
 )
 
-USER_AGENT = (
-    "MyResearchCrawler/0.2 (+mailto:YOUR_EMAIL@example.com)"
+CRAWLER_VERSION = "0.3"
+CRAWLER_CONTACT = os.getenv("CRAWLER_CONTACT", "").strip()
+USER_AGENT = os.getenv("USER_AGENT", "").strip() or (
+    f"MyResearchCrawler/{CRAWLER_VERSION} (+{CRAWLER_CONTACT})"
+    if CRAWLER_CONTACT
+    else f"MyResearchCrawler/{CRAWLER_VERSION}"
 )
 
 # Common assets that are not useful as HTML pages.
@@ -94,12 +108,135 @@ SKIPPED_EXTENSIONS = {
     ".zip", ".gz", ".rar", ".7z",
 }
 
+# HTTP statuses handled by the spider callback instead of
+# HttpErrorMiddleware. Redirect statuses (301/302/303/307/308) are
+# intentionally excluded so RedirectMiddleware can follow them.
+# (handle_httpstatus_all=True would also disable redirect following.)
+HANDLED_HTTP_STATUSES = (304, *range(400, 600))
+
 
 # ============================================================
-# 2. URL UTILITIES
+# 2. DATABASE POOL & TEXT SANITIZATION
+# ============================================================
+
+_pool: AsyncConnectionPool | None = None
+_pool_lock: asyncio.Lock | None = None
+
+
+async def get_pool() -> AsyncConnectionPool:
+    global _pool, _pool_lock
+
+    if _pool is None:
+        if _pool_lock is None:
+            _pool_lock = asyncio.Lock()
+
+        async with _pool_lock:
+            if _pool is None:
+                if not DB_CONFIG.get("password"):
+                    raise RuntimeError(
+                        "DB_PASSWORD is not set. Configure it in the "
+                        "environment or .env before starting the crawler."
+                    )
+
+                pool = AsyncConnectionPool(
+                    conninfo="",
+                    kwargs=DB_CONFIG,
+                    min_size=DB_POOL_MIN_SIZE,
+                    max_size=DB_POOL_MAX_SIZE,
+                    timeout=DB_POOL_TIMEOUT_SECONDS,
+                    open=False,
+                    name="crawler",
+                )
+                await pool.open(wait=True)
+                _pool = pool
+
+    return _pool
+
+
+async def close_pool() -> None:
+    global _pool, _pool_lock
+
+    pool = _pool
+    _pool = None
+    _pool_lock = None
+
+    if pool is not None:
+        await pool.close()
+
+
+async def get_seed_urls():
+    async with (await get_pool()).connection() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute("""
+                SELECT source_url
+                FROM crawl_sources
+                WHERE enabled = TRUE
+                ORDER BY id;
+            """)
+
+            rows = await cursor.fetchall()
+
+    return [row[0] for row in rows]
+
+
+# PostgreSQL TEXT fields cannot contain NUL bytes, and control
+# characters make extracted text noisy.
+_UNSAFE_TEXT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_text(value):
+    if value is None:
+        return None
+
+    if not isinstance(value, str):
+        value = str(value)
+
+    return _UNSAFE_TEXT_RE.sub("", value)
+
+
+def parse_retry_after(value):
+    """
+    Parse an HTTP Retry-After header (seconds or HTTP date) into seconds.
+    """
+    if value is None:
+        return None
+
+    if isinstance(value, bytes):
+        value = value.decode("latin-1", errors="ignore")
+
+    text = str(value).strip()
+
+    if not text:
+        return None
+
+    if text.isdigit():
+        return min(int(text), MAX_RETRY_BACKOFF_SECONDS)
+
+    try:
+        retry_at = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+    if retry_at is None:
+        return None
+
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+
+    delay = int((retry_at - datetime.now(timezone.utc)).total_seconds())
+
+    return max(0, min(delay, MAX_RETRY_BACKOFF_SECONDS))
+
+
+# ============================================================
+# 3. URL UTILITIES & REDIRECT SCOPE
 # ============================================================
 
 ALLOWED_HOST_ROOTS = set()
+
+
+class OffDomainRedirectError(IgnoreRequest):
+    """Raised when a redirect points outside the configured seed domains."""
 
 
 def should_abort_browser_request(request):
@@ -119,7 +256,7 @@ def should_abort_browser_request(request):
         hostname,
         ALLOWED_HOST_ROOTS
     )
-    
+
 
 def normalize_url(url):
     """
@@ -192,42 +329,85 @@ def get_seed_root(hostname):
     return hostname
 
 
+def _reject_off_domain_redirect(result, spider):
+    if isinstance(result, scrapy.Request):
+        allowed_roots = getattr(spider, "allowed_roots", None)
+        if not allowed_roots:
+            allowed_roots = ALLOWED_HOST_ROOTS
+
+        hostname = get_hostname(result.url)
+
+        if not is_allowed_host(hostname, allowed_roots):
+            raise OffDomainRedirectError(
+                "Redirected outside configured seed domains: "
+                f"{result.url}"
+            )
+
+    return result
+
+
+class ScopedRedirectMiddleware(RedirectMiddleware):
+    """HTTP redirect middleware that refuses off-domain targets."""
+
+    def process_response(self, request, response, spider=None):
+        spider = spider or self.crawler.spider
+        result = super().process_response(request, response)
+        return _reject_off_domain_redirect(result, spider)
+
+
+class ScopedMetaRefreshMiddleware(MetaRefreshMiddleware):
+    """Meta-refresh redirect middleware that refuses off-domain targets."""
+
+    def process_response(self, request, response, spider=None):
+        spider = spider or self.crawler.spider
+        result = super().process_response(request, response)
+        return _reject_off_domain_redirect(result, spider)
+
+
 # ============================================================
-# 3. POSTGRESQL FRONTIER
+# 4. POSTGRESQL FRONTIER
 # ============================================================
 
 class CrawlFrontier:
 
-    def __init__(self):
-        self.connection_config = DB_CONFIG
-
-    def enqueue_urls(self, urls, allowed_roots, default_delay):
+    async def enqueue_urls(self, urls, allowed_roots, default_delay):
         """
         Insert newly discovered URLs.
 
         Existing URLs are not reset to pending. This prevents
         repeatedly crawling already completed pages.
         """
+        rows = []
+        domains = set()
+
+        for url, depth, priority in urls:
+            url = normalize_url(url)
+
+            if not url:
+                continue
+
+            domain = get_hostname(url)
+
+            if not is_allowed_host(domain, allowed_roots):
+                continue
+
+            if should_skip_url(url):
+                continue
+
+            rows.append((url, domain, depth, priority))
+            domains.add(domain)
+
+        if not rows:
+            return 0
+
         inserted = 0
 
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
-
-                for url, depth, priority in urls:
-                    url = normalize_url(url)
-
-                    if not url:
-                        continue
-
-                    domain = get_hostname(url)
-
-                    if not is_allowed_host(domain, allowed_roots):
-                        continue
-
-                    if should_skip_url(url):
-                        continue
-
-                    cursor.execute(
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                # Upsert domains in sorted order to avoid deadlocks
+                # between concurrent workers.
+                for domain in sorted(domains):
+                    await cursor.execute(
                         """
                         INSERT INTO crawl_domains (
                             domain,
@@ -237,12 +417,15 @@ class CrawlFrontier:
                         ON CONFLICT (domain)
                         DO UPDATE SET
                             minimum_delay_seconds =
-                                EXCLUDED.minimum_delay_seconds;
+                                EXCLUDED.minimum_delay_seconds
+                        WHERE crawl_domains.minimum_delay_seconds
+                              IS DISTINCT FROM EXCLUDED.minimum_delay_seconds;
                         """,
                         (domain, default_delay)
                     )
 
-                    cursor.execute(
+                for url, domain, depth, priority in rows:
+                    await cursor.execute(
                         """
                         INSERT INTO crawl_frontier (
                             url,
@@ -257,42 +440,74 @@ class CrawlFrontier:
                         (url, domain, depth, priority)
                     )
 
-                    if cursor.fetchone():
+                    if await cursor.fetchone():
                         inserted += 1
 
         return inserted
 
-    def recover_expired_leases(self):
+    async def recover_expired_leases(self):
         """
-        Requeue URLs whose workers disappeared before completion.
+        Requeue (or fail) URLs whose workers disappeared before completion.
+
+        Each recovery counts as an attempt so that a URL which reliably
+        crashes or times out its worker eventually ends up in 'failed'
+        instead of being retried forever.
         """
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
                     """
                     UPDATE crawl_frontier
                     SET
-                        status = 'pending',
+                        retry_count = retry_count + 1,
+                        status = CASE
+                            WHEN retry_count < %s THEN 'pending'
+                            ELSE 'failed'
+                        END,
+                        next_crawl_at = CASE
+                            WHEN retry_count < %s THEN
+                                NOW() + make_interval(
+                                    secs => LEAST(
+                                        %s::double precision,
+                                        %s::double precision
+                                        * POWER(2, LEAST(retry_count, 16))
+                                    )
+                                )
+                            ELSE next_crawl_at
+                        END,
                         lease_expires_at = NULL,
-                        next_crawl_at = NOW(),
-                        last_error = COALESCE(
-                            last_error,
-                            'Recovered expired processing lease'
-                        )
+                        last_error = CASE
+                            WHEN last_error IS NULL OR last_error = '' THEN
+                                'Recovered expired processing lease'
+                            ELSE last_error || ' (lease expired)'
+                        END
                     WHERE status = 'processing'
-                      AND lease_expires_at < NOW();
-                    """
+                      AND lease_expires_at < NOW()
+                    RETURNING status;
+                    """,
+                    (
+                        MAX_RETRIES,
+                        MAX_RETRIES,
+                        MAX_RETRY_BACKOFF_SECONDS,
+                        RETRY_BASE_DELAY_SECONDS,
+                    )
                 )
 
-                recovered = cursor.rowcount
+                statuses = await cursor.fetchall()
 
-        if recovered:
+        recovered = sum(1 for (status,) in statuses if status == "pending")
+        exhausted = sum(1 for (status,) in statuses if status == "failed")
+
+        if statuses:
             logging.warning(
-                "Recovered %s URLs from expired leases",
-                recovered
+                "Recovered %s URLs from expired leases (%s exhausted retries)",
+                recovered,
+                exhausted,
             )
 
-    def claim_next_url(self, max_pages_per_domain):
+        return recovered, exhausted
+
+    async def claim_next_url(self, max_pages_per_domain):
         """
         Atomically claim one eligible URL.
 
@@ -300,10 +515,10 @@ class CrawlFrontier:
         Domain scheduling prevents concurrent requests to the
         same hostname.
         """
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
 
-                cursor.execute(
+                await cursor.execute(
                     """
                     SELECT
                         f.id,
@@ -341,26 +556,26 @@ class CrawlFrontier:
                     (max_pages_per_domain,)
                 )
 
-                row = cursor.fetchone()
+                row = await cursor.fetchone()
 
                 if not row:
                     return None
 
                 frontier_id, url, domain, depth = row
 
-                cursor.execute(
+                await cursor.execute(
                     """
                     UPDATE crawl_frontier
                     SET
                         status = 'processing',
                         lease_expires_at =
-                            NOW() + INTERVAL '5 minutes'
+                            NOW() + make_interval(secs => %s)
                     WHERE id = %s;
                     """,
-                    (frontier_id,)
+                    (LEASE_DURATION_SECONDS, frontier_id)
                 )
 
-                cursor.execute(
+                await cursor.execute(
                     """
                     UPDATE crawl_domains
                     SET next_allowed_at =
@@ -377,7 +592,81 @@ class CrawlFrontier:
                     "depth": depth,
                 }
 
-    def record_http_failure(
+    async def _apply_failed_state(
+        self,
+        cursor,
+        frontier_id,
+        error,
+        retryable=True,
+    ):
+        """
+        Retry transient failures with increasing delays.
+        Permanent failures (or exhausted retries) end in 'failed'.
+        """
+        await cursor.execute(
+            """
+            SELECT retry_count
+            FROM crawl_frontier
+            WHERE id = %s
+            FOR UPDATE;
+            """,
+            (frontier_id,)
+        )
+
+        row = await cursor.fetchone()
+
+        if not row:
+            return
+
+        retry_count = row[0]
+        safe_error = (sanitize_text(error) or "Unknown error")[:2000]
+
+        should_retry = (
+            retryable and retry_count < MAX_RETRIES
+        )
+
+        if should_retry:
+            delay_seconds = min(
+                MAX_RETRY_BACKOFF_SECONDS,
+                RETRY_BASE_DELAY_SECONDS * (2 ** retry_count)
+            )
+
+            await cursor.execute(
+                """
+                UPDATE crawl_frontier
+                SET
+                    status = 'pending',
+                    retry_count = retry_count + 1,
+                    next_crawl_at =
+                        NOW() + make_interval(secs => %s),
+                    lease_expires_at = NULL,
+                    last_error = %s
+                WHERE id = %s;
+                """,
+                (delay_seconds, safe_error, frontier_id)
+            )
+        else:
+            await cursor.execute(
+                """
+                UPDATE crawl_frontier
+                SET
+                    status = 'failed',
+                    retry_count = retry_count + 1,
+                    lease_expires_at = NULL,
+                    last_error = %s
+                WHERE id = %s;
+                """,
+                (safe_error, frontier_id)
+            )
+
+    async def mark_failed(self, frontier_id, error, retryable=True):
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await self._apply_failed_state(
+                    cursor, frontier_id, error, retryable
+                )
+
+    async def record_http_failure(
         self,
         frontier_id,
         url,
@@ -385,11 +674,15 @@ class CrawlFrontier:
         error,
         retryable=False
     ):
-        self.mark_failed(frontier_id, error, retryable)
+        safe_error = (sanitize_text(error) or "")[:2000]
 
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await self._apply_failed_state(
+                    cursor, frontier_id, error, retryable
+                )
+
+                await cursor.execute(
                     """
                     INSERT INTO crawl_history (
                         requested_url,
@@ -398,13 +691,39 @@ class CrawlFrontier:
                     )
                     VALUES (%s, %s, %s);
                     """,
-                    (url, status, error)
+                    (sanitize_text(url), status, safe_error)
                 )
 
-    def mark_crawled(self, frontier_id):
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
+    async def record_failed_attempt(
+        self,
+        frontier_id,
+        url,
+        error,
+        retryable=True
+    ):
+        safe_error = (sanitize_text(error) or "Unknown error")[:2000]
+
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await self._apply_failed_state(
+                    cursor, frontier_id, error, retryable
+                )
+
+                await cursor.execute(
+                    """
+                    INSERT INTO crawl_history (
+                        requested_url,
+                        error_message
+                    )
+                    VALUES (%s, %s);
+                    """,
+                    (sanitize_text(url), safe_error)
+                )
+
+    async def mark_crawled(self, frontier_id):
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
                     """
                     UPDATE crawl_frontier
                     SET
@@ -417,10 +736,12 @@ class CrawlFrontier:
                     (frontier_id,)
                 )
 
-    def mark_deferred(self, frontier_id, reason):
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
+    async def mark_deferred(self, frontier_id, reason):
+        safe_reason = (sanitize_text(reason) or "Deferred")[:2000]
+
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
                     """
                     UPDATE crawl_frontier
                     SET
@@ -429,115 +750,132 @@ class CrawlFrontier:
                         last_error = %s
                     WHERE id = %s;
                     """,
-                    (reason[:2000], frontier_id)
+                    (safe_reason, frontier_id)
                 )
 
-    def mark_failed(self, frontier_id, error, retryable=True):
+    async def record_domain_error(self, domain, retry_after_seconds=None):
         """
-        Retry transient failures with increasing delays.
-        Permanent failures are left in failed state.
+        Increment the domain's consecutive error count and push out its
+        next_allowed_at with exponential backoff (or Retry-After, if larger).
         """
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
+        if not domain:
+            return None
 
-                cursor.execute(
+        retry_after = max(0.0, float(retry_after_seconds or 0))
+
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
                     """
-                    SELECT retry_count
-                    FROM crawl_frontier
-                    WHERE id = %s
-                    FOR UPDATE;
+                    UPDATE crawl_domains
+                    SET
+                        consecutive_errors = consecutive_errors + 1,
+                        next_allowed_at = GREATEST(
+                            next_allowed_at,
+                            NOW() + make_interval(secs => GREATEST(
+                                LEAST(
+                                    %s::double precision,
+                                    %s::double precision
+                                    * POWER(2, LEAST(consecutive_errors, 16))
+                                ),
+                                %s::double precision
+                            ))
+                        )
+                    WHERE domain = %s
+                    RETURNING consecutive_errors, next_allowed_at;
                     """,
-                    (frontier_id,)
+                    (
+                        DOMAIN_ERROR_COOLDOWN_MAX_SECONDS,
+                        DOMAIN_ERROR_COOLDOWN_BASE_SECONDS,
+                        retry_after,
+                        domain,
+                    )
                 )
 
-                row = cursor.fetchone()
+                row = await cursor.fetchone()
 
-                if not row:
-                    return
+        if row:
+            logging.warning(
+                "Domain %s error streak=%s; cooling down until %s",
+                domain,
+                row[0],
+                row[1],
+            )
 
-                retry_count = row[0]
-                should_retry = (
-                    retryable and retry_count < MAX_RETRIES
-                )
+        return row
 
-                if should_retry:
-                    delay_seconds = min(
-                        3600,
-                        10 * (2 ** retry_count)
-                    )
+    async def reset_domain_errors(self, domain):
+        if not domain:
+            return
 
-                    cursor.execute(
-                        """
-                        UPDATE crawl_frontier
-                        SET
-                            status = 'pending',
-                            retry_count = retry_count + 1,
-                            next_crawl_at =
-                                NOW() + (%s * INTERVAL '1 second'),
-                            lease_expires_at = NULL,
-                            last_error = %s
-                        WHERE id = %s;
-                        """,
-                        (delay_seconds, error[:2000], frontier_id)
-                    )
-                else:
-                    cursor.execute(
-                        """
-                        UPDATE crawl_frontier
-                        SET
-                            status = 'failed',
-                            retry_count = retry_count + 1,
-                            lease_expires_at = NULL,
-                            last_error = %s
-                        WHERE id = %s;
-                        """,
-                        (error[:2000], frontier_id)
-                    )
-
-    def record_failed_attempt(
-        self,
-        frontier_id,
-        url,
-        error,
-        retryable=True
-    ):
-        self.mark_failed(frontier_id, error, retryable)
-
-        with psycopg.connect(**self.connection_config) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
                     """
-                    INSERT INTO crawl_history (
-                        requested_url,
-                        error_message
-                    )
-                    VALUES (%s, %s);
+                    UPDATE crawl_domains
+                    SET consecutive_errors = 0
+                    WHERE domain = %s
+                      AND consecutive_errors > 0;
                     """,
-                    (url, error[:2000])
+                    (domain,)
                 )
+
+    async def has_pending_work(self, max_pages_per_domain):
+        """
+        True when there is at least one pending frontier URL whose domain
+        has not reached its page cap. Such work might be delayed by
+        next_crawl_at / next_allowed_at, so workers should not treat it
+        as idle.
+        """
+        async with (await get_pool()).connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM crawl_frontier f
+                        JOIN crawl_domains d
+                          ON d.domain = f.domain
+                        WHERE f.status = 'pending'
+                          AND (
+                              SELECT COUNT(*)
+                              FROM crawl_frontier completed
+                              WHERE completed.domain = f.domain
+                                AND completed.status IN ('crawled', 'failed')
+                          ) < %s
+                    );
+                    """,
+                    (max_pages_per_domain,)
+                )
+
+                row = await cursor.fetchone()
+
+        return bool(row and row[0])
 
 
 # ============================================================
-# 4. CONTENT EXTRACTION
+# 5. CONTENT EXTRACTION
 # ============================================================
 
 def extract_page_content(response):
     soup = BeautifulSoup(response.text, "html.parser")
 
-    title = (
-        soup.title.get_text(strip=True)
-        if soup.title else None
-    )
+    title = None
+
+    if soup.title:
+        title = sanitize_text(soup.title.get_text(strip=True)) or None
 
     description = soup.find(
         "meta",
         attrs={"name": "description"}
     )
 
-    meta_description = (
-        description.get("content", "").strip()
-        if description else None
-    )
+    meta_description = None
+
+    if description:
+        content = description.get("content")
+        if content:
+            meta_description = sanitize_text(content.strip()) or None
 
     for element in soup([
         "script", "style", "noscript", "svg",
@@ -552,7 +890,7 @@ def extract_page_content(response):
         strip=True
     )
 
-    extracted_text = " ".join(extracted_text.split())
+    extracted_text = sanitize_text(" ".join(extracted_text.split()))
 
     html_hash = hashlib.sha256(response.body).hexdigest()
 
@@ -597,190 +935,250 @@ def looks_like_javascript_shell(response, extracted_text):
 
 
 # ============================================================
-# 5. POSTGRESQL ITEM PIPELINE
+# 6. POSTGRESQL ITEM PIPELINE
 # ============================================================
 
 class PostgresPipeline:
 
-    def open_spider(self):
-        self.connection = psycopg.connect(**DB_CONFIG)
-        logging.info("Connected to PostgreSQL")
+    async def open_spider(self, spider=None):
+        await get_pool()
+        logging.info("Connected to PostgreSQL (connection pool ready)")
 
-    def close_spider(self):
-        if hasattr(self, "connection"):
-            self.connection.close()
-            logging.info("PostgreSQL connection closed")
+    async def close_spider(self, spider=None):
+        await close_pool()
+        logging.info("PostgreSQL connection pool closed")
 
-    def process_item(self, item):
+    async def process_item(self, item, spider=None):
+        frontier = CrawlFrontier()
 
         frontier_id = item["frontier_id"]
         url = item["url"]
+        http_status = item.get("http_status")
+        error_message = sanitize_text(item.get("error_message"))
 
         try:
-            with self.connection.cursor() as cursor:
+            async with (await get_pool()).connection() as conn:
+                async with conn.cursor() as cursor:
 
-                page_id = None
+                    page_id = None
 
-                if item["is_html"] and 200 <= item["http_status"] < 400:
+                    if item.get("is_html") and 200 <= http_status < 400:
 
-                    cursor.execute(
-                        """
-                        INSERT INTO pages (
-                            url,
-                            final_url,
-                            domain,
-                            http_status,
-                            page_title,
-                            meta_description,
-                            extracted_text,
-                            html_hash,
-                            content_type,
-                            content_length,
-                            fetched_at,
-                            updated_at
-                        )
-                        VALUES (
-                            %(url)s,
-                            %(final_url)s,
-                            %(domain)s,
-                            %(http_status)s,
-                            %(page_title)s,
-                            %(meta_description)s,
-                            %(extracted_text)s,
-                            %(html_hash)s,
-                            %(content_type)s,
-                            %(content_length)s,
-                            NOW(),
-                            NOW()
-                        )
-                        ON CONFLICT (url)
-                        DO UPDATE SET
-                            final_url = EXCLUDED.final_url,
-                            domain = EXCLUDED.domain,
-                            http_status = EXCLUDED.http_status,
-                            page_title = EXCLUDED.page_title,
-                            meta_description = EXCLUDED.meta_description,
-                            extracted_text = EXCLUDED.extracted_text,
-                            html_hash = EXCLUDED.html_hash,
-                            content_type = EXCLUDED.content_type,
-                            content_length = EXCLUDED.content_length,
-                            fetched_at = NOW(),
-                            updated_at = NOW()
-                        RETURNING id;
-                        """,
-                        dict(item)
-                    )
-
-                    page_id = cursor.fetchone()[0]
-
-                    for link in item["links"]:
-                        cursor.execute(
+                        await cursor.execute(
                             """
-                            INSERT INTO page_links (
-                                source_page_id,
-                                target_url,
-                                anchor_text
+                            INSERT INTO pages (
+                                url,
+                                final_url,
+                                domain,
+                                http_status,
+                                page_title,
+                                meta_description,
+                                extracted_text,
+                                html_hash,
+                                content_type,
+                                content_length,
+                                fetched_at,
+                                updated_at
                             )
-                            VALUES (%s, %s, %s)
-                            ON CONFLICT (
-                                source_page_id,
-                                target_url
+                            VALUES (
+                                %(url)s,
+                                %(final_url)s,
+                                %(domain)s,
+                                %(http_status)s,
+                                %(page_title)s,
+                                %(meta_description)s,
+                                %(extracted_text)s,
+                                %(html_hash)s,
+                                %(content_type)s,
+                                %(content_length)s,
+                                NOW(),
+                                NOW()
                             )
+                            ON CONFLICT (url)
                             DO UPDATE SET
-                                anchor_text = EXCLUDED.anchor_text;
+                                final_url = EXCLUDED.final_url,
+                                domain = EXCLUDED.domain,
+                                http_status = EXCLUDED.http_status,
+                                page_title = EXCLUDED.page_title,
+                                meta_description = EXCLUDED.meta_description,
+                                extracted_text = EXCLUDED.extracted_text,
+                                html_hash = EXCLUDED.html_hash,
+                                content_type = EXCLUDED.content_type,
+                                content_length = EXCLUDED.content_length,
+                                fetched_at = NOW(),
+                                updated_at = NOW()
+                            RETURNING id;
                             """,
-                            (
-                                page_id,
-                                link["url"],
-                                link["anchor_text"]
-                            )
+                            {
+                                "url": url,
+                                "final_url": item["final_url"],
+                                "domain": item["domain"],
+                                "http_status": http_status,
+                                "page_title": sanitize_text(
+                                    item.get("page_title")
+                                ),
+                                "meta_description": sanitize_text(
+                                    item.get("meta_description")
+                                ),
+                                "extracted_text": sanitize_text(
+                                    item.get("extracted_text")
+                                ),
+                                "html_hash": item.get("html_hash"),
+                                "content_type": sanitize_text(
+                                    item.get("content_type")
+                                ),
+                                "content_length": item.get("content_length"),
+                            }
                         )
 
-                cursor.execute(
-                    """
-                    INSERT INTO crawl_history (
-                        page_id,
-                        requested_url,
-                        http_status,
-                        response_time_ms,
-                        error_message
-                    )
-                    VALUES (%s, %s, %s, %s, %s);
-                    """,
-                    (
-                        page_id,
-                        url,
-                        item["http_status"],
-                        item["response_time_ms"],
-                        item["error_message"]
-                    )
-                )
+                        page_row = await cursor.fetchone()
+                        page_id = page_row[0] if page_row else None
 
-                if 200 <= item["http_status"] < 400:
-                    cursor.execute(
-                        """
-                        UPDATE crawl_frontier
-                        SET
-                            status = 'crawled',
-                            last_crawled_at = NOW(),
-                            lease_expires_at = NULL,
-                            last_error = NULL
-                        WHERE id = %s;
-                        """,
-                        (frontier_id,)
-                    )
+                        for link in item.get("links", []):
+                            await cursor.execute(
+                                """
+                                INSERT INTO page_links (
+                                    source_page_id,
+                                    target_url,
+                                    anchor_text
+                                )
+                                VALUES (%s, %s, %s)
+                                ON CONFLICT (
+                                    source_page_id,
+                                    target_url
+                                )
+                                DO UPDATE SET
+                                    anchor_text = EXCLUDED.anchor_text;
+                                """,
+                                (
+                                    page_id,
+                                    link["url"],
+                                    sanitize_text(link.get("anchor_text"))
+                                )
+                            )
 
-                else:
-                    cursor.execute(
+                    await cursor.execute(
                         """
-                        UPDATE crawl_frontier
-                        SET
-                            status = 'failed',
-                            lease_expires_at = NULL,
-                            last_error = %s
-                        WHERE id = %s;
+                        INSERT INTO crawl_history (
+                            page_id,
+                            requested_url,
+                            http_status,
+                            response_time_ms,
+                            error_message
+                        )
+                        VALUES (%s, %s, %s, %s, %s);
                         """,
                         (
-                            item["error_message"] or
-                            f"HTTP status {item['http_status']}",
-                            frontier_id
+                            page_id,
+                            url,
+                            http_status,
+                            item.get("response_time_ms"),
+                            error_message
                         )
                     )
 
-            self.connection.commit()
+                    if 200 <= http_status < 400:
+                        await cursor.execute(
+                            """
+                            UPDATE crawl_frontier
+                            SET
+                                status = 'crawled',
+                                last_crawled_at = NOW(),
+                                lease_expires_at = NULL,
+                                last_error = NULL
+                            WHERE id = %s;
+                            """,
+                            (frontier_id,)
+                        )
+                    else:
+                        await cursor.execute(
+                            """
+                            UPDATE crawl_frontier
+                            SET
+                                status = 'failed',
+                                lease_expires_at = NULL,
+                                last_error = %s
+                            WHERE id = %s;
+                            """,
+                            (
+                                error_message
+                                or f"HTTP status {http_status}",
+                                frontier_id
+                            )
+                        )
 
             logging.info(
                 "Stored page: %s | HTTP %s",
                 url,
-                item["http_status"]
+                http_status
             )
 
             return item
 
-        except Exception:
-            self.connection.rollback()
-            raise
+        except Exception as exc:
+            logging.exception(
+                "Failed to persist page: %s (frontier_id=%s)",
+                url,
+                frontier_id,
+            )
+
+            # Do not leave the frontier row stuck in 'processing' until its
+            # lease expires; record the failure (with retry accounting) now.
+            try:
+                await frontier.record_failed_attempt(
+                    frontier_id,
+                    url,
+                    f"Persistence error: {exc!r}",
+                    retryable=True,
+                )
+            except Exception:
+                logging.exception(
+                    "Could not record persistence failure for "
+                    "frontier_id=%s",
+                    frontier_id,
+                )
+
+            raise DropItem(
+                f"Failed to persist item for {url}: {exc}"
+            ) from exc
 
 
 # ============================================================
-# 6. SPIDER
+# 7. SPIDER
 # ============================================================
 
 class WebCrawler(scrapy.Spider):
 
     name = "web_crawler"
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
 
-        if not SEED_URLS:
+        self.seed_urls = []
+        self.allowed_roots = set()
+        self.allowed_domains = []
+
+        self.frontier = CrawlFrontier()
+
+        self.active_requests = 0
+        self.pages_processed = 0
+
+    def _release_slot(self):
+        self.active_requests = max(0, self.active_requests - 1)
+        self.pages_processed += 1
+
+    async def _load_seed_urls(self):
+        seeds = await get_seed_urls()
+
+        if not seeds:
             raise ValueError(
-                "No seed URLs configured. Set CRAWL_SEED_URLS in .env"
+                "No enabled seed URLs configured. "
+                "Add rows to the crawl_sources table."
             )
 
         normalized_seeds = []
 
-        for seed in SEED_URLS:
+        for seed in seeds:
             normalized = normalize_url(seed)
 
             if not normalized:
@@ -794,16 +1192,11 @@ class WebCrawler(scrapy.Spider):
             get_seed_root(get_hostname(url))
             for url in self.seed_urls
         }
-        
+
         ALLOWED_HOST_ROOTS.clear()
         ALLOWED_HOST_ROOTS.update(self.allowed_roots)
 
         self.allowed_domains = list(self.allowed_roots)
-
-        self.frontier = CrawlFrontier()
-
-        self.active_requests = 0
-        self.pages_processed = 0
 
         self.logger.info(
             "Seed URLs: %s",
@@ -820,8 +1213,9 @@ class WebCrawler(scrapy.Spider):
         Seed the database, recover abandoned work, then continuously
         claim eligible URLs from PostgreSQL.
         """
-        await asyncio.to_thread(
-            self.frontier.enqueue_urls,
+        await self._load_seed_urls()
+
+        await self.frontier.enqueue_urls(
             [
                 (url, 0, 100)
                 for url in self.seed_urls
@@ -830,20 +1224,38 @@ class WebCrawler(scrapy.Spider):
             DOMAIN_DELAY_SECONDS
         )
 
-        await asyncio.to_thread(
-            self.frontier.recover_expired_leases
-        )
+        await self.frontier.recover_expired_leases()
 
+        last_recovery = time.monotonic()
         idle_since = None
 
         while self.pages_processed < MAX_PAGES_PER_RUN:
 
-            if self.active_requests < 4:
+            now = time.monotonic()
 
-                claimed = await asyncio.to_thread(
-                    self.frontier.claim_next_url,
-                    MAX_PAGES_PER_DOMAIN
-                )
+            if now - last_recovery >= LEASE_RECOVERY_INTERVAL_SECONDS:
+                try:
+                    await self.frontier.recover_expired_leases()
+                except Exception:
+                    self.logger.exception(
+                        "Periodic expired-lease recovery failed"
+                    )
+                last_recovery = now
+
+            if (
+                self.active_requests < CONCURRENT_REQUESTS
+                and self.pages_processed + self.active_requests
+                < MAX_PAGES_PER_RUN
+            ):
+                try:
+                    claimed = await self.frontier.claim_next_url(
+                        MAX_PAGES_PER_DOMAIN
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "Failed to claim next URL from frontier"
+                    )
+                    claimed = None
 
                 if claimed:
                     self.active_requests += 1
@@ -856,7 +1268,8 @@ class WebCrawler(scrapy.Spider):
                         meta={
                             "frontier_id": claimed["id"],
                             "depth": claimed["depth"],
-                            "handle_httpstatus_all": True,
+                            "handle_httpstatus_list": HANDLED_HTTP_STATUSES,
+                            "is_start_request": False,
                         },
                         dont_filter=True
                     )
@@ -864,18 +1277,31 @@ class WebCrawler(scrapy.Spider):
                     continue
 
             if self.active_requests == 0:
-
-                if idle_since is None:
-                    idle_since = time.monotonic()
-
-                elapsed = time.monotonic() - idle_since
-
-                if elapsed >= IDLE_SHUTDOWN_SECONDS:
-                    self.logger.info(
-                        "No eligible URLs. Stopping this run."
+                try:
+                    remaining = await self.frontier.has_pending_work(
+                        MAX_PAGES_PER_DOMAIN
                     )
-                    break
+                except Exception:
+                    self.logger.exception(
+                        "Failed to inspect frontier state"
+                    )
+                    remaining = False
 
+                if remaining:
+                    # Work exists but is delayed (retry backoff, domain
+                    # cooldown, or domain delay). Do not treat it as idle.
+                    idle_since = None
+                else:
+                    if idle_since is None:
+                        idle_since = time.monotonic()
+                    elif (
+                        time.monotonic() - idle_since
+                        >= IDLE_SHUTDOWN_SECONDS
+                    ):
+                        self.logger.info(
+                            "No eligible URLs. Stopping this run."
+                        )
+                        break
             else:
                 idle_since = None
 
@@ -888,250 +1314,295 @@ class WebCrawler(scrapy.Spider):
                 MAX_PAGES_PER_RUN
             )
 
-    def parse(self, response):
-
+    async def parse(self, response):
         frontier_id = response.meta["frontier_id"]
         depth = response.meta["depth"]
+        release_slot = True
 
-        content_type = response.headers.get(
-            "Content-Type", b""
-        ).decode("latin-1").lower()
+        try:
+            content_type = response.headers.get(
+                "Content-Type", b""
+            ).decode("latin-1").lower()
 
-        self.logger.info(
-            "Received response | URL: %s | Status: %s | "
-            "Content-Type: %s",
-            response.url,
-            response.status,
-            content_type
-        )
-
-        final_host = get_hostname(response.url)
-
-        # Do not process pages reached through an off-domain redirect.
-        if not is_allowed_host(final_host, self.allowed_roots):
-
-            self.frontier.mark_deferred(
-                frontier_id,
-                "Redirected outside configured seed domains"
-            )
-
-            self.active_requests -= 1
-            return
-
-        if response.status >= 400:
-
-            retryable = (
-                response.status in (408, 425, 429)
-                or response.status >= 500
-            )
-
-            self.frontier.record_http_failure(
-                frontier_id,
-                response.request.url,
+            self.logger.info(
+                "Received response | URL: %s | Status: %s | "
+                "Content-Type: %s",
+                response.url,
                 response.status,
-                f"HTTP {response.status}",
-                retryable=retryable
+                content_type
             )
 
-            self.active_requests -= 1
-            self.pages_processed += 1
-            return
+            final_host = get_hostname(response.url)
+            request_host = get_hostname(response.request.url)
 
-        if "text/html" not in content_type:
+            # Do not process pages reached through an off-domain redirect.
+            if not is_allowed_host(final_host, self.allowed_roots):
+                await self.frontier.mark_deferred(
+                    frontier_id,
+                    "Redirected outside configured seed domains"
+                )
+                return []
 
-            item = {
+            if response.status >= 400:
+                retryable = (
+                    response.status in (408, 425, 429)
+                    or response.status >= 500
+                )
+
+                await self.frontier.record_http_failure(
+                    frontier_id,
+                    response.request.url,
+                    response.status,
+                    f"HTTP {response.status}",
+                    retryable=retryable
+                )
+
+                if retryable:
+                    await self.frontier.record_domain_error(
+                        request_host,
+                        retry_after_seconds=parse_retry_after(
+                            response.headers.get(b"Retry-After")
+                        ),
+                    )
+                else:
+                    await self.frontier.reset_domain_errors(
+                        request_host
+                    )
+
+                return []
+
+            await self.frontier.reset_domain_errors(request_host)
+
+            response_time_ms = int(
+                response.meta.get("download_latency", 0) * 1000
+            )
+
+            if "text/html" not in content_type:
+                return [{
+                    "frontier_id": frontier_id,
+                    "url": response.request.url,
+                    "final_url": response.url,
+                    "domain": final_host,
+                    "http_status": response.status,
+                    "page_title": None,
+                    "meta_description": None,
+                    "extracted_text": None,
+                    "html_hash": None,
+                    "content_type": content_type,
+                    "content_length": len(response.body),
+                    "response_time_ms": response_time_ms,
+                    "links": [],
+                    "is_html": False,
+                    "error_message": None,
+                }]
+
+            content = extract_page_content(response)
+
+            # If the HTTP response looks like a JS shell, retry the
+            # same URL using Playwright once.
+            if (
+                ENABLE_PLAYWRIGHT
+                and not response.meta.get("playwright")
+                and looks_like_javascript_shell(
+                    response,
+                    content["extracted_text"]
+                )
+            ):
+                self.logger.info(
+                    "Possible JavaScript shell. Retrying with browser: %s",
+                    response.url
+                )
+
+                # Keep active_requests unchanged. The browser request
+                # is still processing this frontier entry.
+                release_slot = False
+
+                return [scrapy.Request(
+                    url=response.url,
+                    callback=self.parse,
+                    errback=self.request_failed,
+                    dont_filter=True,
+                    meta={
+                        "frontier_id": frontier_id,
+                        "depth": depth,
+                        "handle_httpstatus_list": HANDLED_HTTP_STATUSES,
+                        "playwright": True,
+                        "is_start_request": False,
+                    }
+                )]
+
+            links = []
+            discovered_urls = []
+            seen_links = set()
+
+            if depth < MAX_CRAWL_DEPTH:
+                for anchor in response.css("a"):
+                    href = anchor.attrib.get("href")
+
+                    if not href:
+                        continue
+
+                    absolute_url = response.urljoin(href)
+                    normalized = normalize_url(absolute_url)
+
+                    if not normalized:
+                        continue
+
+                    hostname = get_hostname(normalized)
+
+                    if not is_allowed_host(
+                        hostname,
+                        self.allowed_roots
+                    ):
+                        continue
+
+                    if should_skip_url(normalized):
+                        continue
+
+                    if normalized in seen_links:
+                        continue
+
+                    seen_links.add(normalized)
+
+                    anchor_text = sanitize_text(
+                        " ".join(anchor.css("::text").getall()).strip()
+                    ) or ""
+
+                    links.append({
+                        "url": normalized,
+                        "anchor_text": anchor_text[:500]
+                    })
+
+                    discovered_urls.append(
+                        (normalized, depth + 1, 0)
+                    )
+
+            # Persist discovered URLs before yielding the page item.
+            if discovered_urls:
+                inserted = await self.frontier.enqueue_urls(
+                    discovered_urls,
+                    self.allowed_roots,
+                    DOMAIN_DELAY_SECONDS
+                )
+
+                self.logger.info(
+                    "Discovered %s links; inserted %s new URLs",
+                    len(discovered_urls),
+                    inserted
+                )
+
+            return [{
                 "frontier_id": frontier_id,
                 "url": response.request.url,
                 "final_url": response.url,
                 "domain": final_host,
                 "http_status": response.status,
-                "page_title": None,
-                "meta_description": None,
-                "extracted_text": None,
-                "html_hash": None,
+                "page_title": content["page_title"],
+                "meta_description": content["meta_description"],
+                "extracted_text": content["extracted_text"],
+                "html_hash": content["html_hash"],
                 "content_type": content_type,
                 "content_length": len(response.body),
-                "response_time_ms": int(
-                    response.meta.get("download_latency", 0) * 1000
-                ),
-                "links": [],
-                "is_html": False,
+                "response_time_ms": response_time_ms,
+                "links": links,
+                "is_html": True,
                 "error_message": None,
-            }
+            }]
 
-            yield item
-
-            self.active_requests -= 1
-            self.pages_processed += 1
-            return
-
-        content = extract_page_content(response)
-
-        # If the HTTP response looks like a JS shell, retry the
-        # same URL using Playwright once.
-        if (
-            ENABLE_PLAYWRIGHT
-            and not response.meta.get("playwright")
-            and looks_like_javascript_shell(
-                response,
-                content["extracted_text"]
-            )
-        ):
-
-            self.logger.info(
-                "Possible JavaScript shell. Retrying with browser: %s",
+        except Exception as exc:
+            self.logger.exception(
+                "Error while processing response | URL: %s",
                 response.url
             )
 
-            yield scrapy.Request(
-                url=response.url,
-                callback=self.parse,
-                errback=self.request_failed,
-                dont_filter=True,
-                meta={
-                    "frontier_id": frontier_id,
-                    "depth": depth,
-                    "handle_httpstatus_all": True,
-                    "playwright": True,
-                }
-            )
-
-            # Keep active_requests unchanged. The browser request
-            # is still processing this frontier entry.
-            return
-
-        links = []
-        discovered_urls = []
-
-        seen_links = set()
-
-        if depth < MAX_CRAWL_DEPTH:
-
-            for anchor in response.css("a"):
-
-                href = anchor.attrib.get("href")
-
-                if not href:
-                    continue
-
-                absolute_url = response.urljoin(href)
-                normalized = normalize_url(absolute_url)
-
-                if not normalized:
-                    continue
-
-                hostname = get_hostname(normalized)
-
-                if not is_allowed_host(
-                    hostname,
-                    self.allowed_roots
-                ):
-                    continue
-
-                if should_skip_url(normalized):
-                    continue
-
-                if normalized in seen_links:
-                    continue
-
-                seen_links.add(normalized)
-
-                anchor_text = " ".join(
-                    anchor.css("::text").getall()
-                ).strip()
-
-                links.append({
-                    "url": normalized,
-                    "anchor_text": anchor_text[:500]
-                })
-
-                discovered_urls.append(
-                    (normalized, depth + 1, 0)
+            try:
+                await self.frontier.record_failed_attempt(
+                    frontier_id,
+                    response.request.url,
+                    f"Spider error: {exc!r}",
+                    retryable=True,
+                )
+            except Exception:
+                self.logger.exception(
+                    "Could not record processing error for frontier_id=%s",
+                    frontier_id
                 )
 
-        # Persist discovered URLs before yielding the page item.
-        if discovered_urls:
-            inserted = self.frontier.enqueue_urls(
-                discovered_urls,
-                self.allowed_roots,
-                DOMAIN_DELAY_SECONDS
-            )
+            return []
 
-            self.logger.info(
-                "Discovered %s links; inserted %s new URLs",
-                len(discovered_urls),
-                inserted
-            )
+        finally:
+            if release_slot:
+                self._release_slot()
 
-        item = {
-            "frontier_id": frontier_id,
-            "url": response.request.url,
-            "final_url": response.url,
-            "domain": final_host,
-            "http_status": response.status,
-            "page_title": content["page_title"],
-            "meta_description": content["meta_description"],
-            "extracted_text": content["extracted_text"],
-            "html_hash": content["html_hash"],
-            "content_type": content_type,
-            "content_length": len(response.body),
-            "response_time_ms": int(
-                response.meta.get("download_latency", 0) * 1000
-            ),
-            "links": links,
-            "is_html": True,
-            "error_message": None,
-        }
-
-        yield item
-
-        self.active_requests -= 1
-        self.pages_processed += 1
-
-    def request_failed(self, failure):
-
+    async def request_failed(self, failure):
         request = failure.request
-
         frontier_id = request.meta.get("frontier_id")
         url = request.url
 
-        error = str(failure.value)
+        error = sanitize_text(str(failure.value)) or (
+            failure.value.__class__.__name__
+        )
 
         self.logger.warning(
-            "Request failed | URL: %s | Error: %s",
+            "Request failed | URL: %s | Error: %s | frontier_id: %s",
             url,
-            error
+            error,
+            frontier_id
         )
 
-        # Robots.txt denials should not be retried.
-        is_robots_denial = (
-            failure.check(IgnoreRequest)
-            and "robots.txt" in error.lower()
-        )
+        try:
+            if frontier_id is None:
+                return
 
-        if is_robots_denial:
-            self.frontier.mark_deferred(
-                frontier_id,
-                "Request disallowed by robots.txt"
+            if failure.check(OffDomainRedirectError):
+                await self.frontier.mark_deferred(
+                    frontier_id,
+                    "Redirected outside configured seed domains"
+                )
+            elif (
+                failure.check(IgnoreRequest)
+                and "robots.txt" in error.lower()
+            ):
+                await self.frontier.mark_deferred(
+                    frontier_id,
+                    "Request disallowed by robots.txt"
+                )
+            else:
+                await self.frontier.record_failed_attempt(
+                    frontier_id,
+                    url,
+                    error,
+                    retryable=True
+                )
+
+                if not failure.check(IgnoreRequest):
+                    await self.frontier.record_domain_error(
+                        get_hostname(url)
+                    )
+        except Exception:
+            self.logger.exception(
+                "Failed to handle request failure for %s",
+                url
             )
-
-        else:
-            self.frontier.record_failed_attempt(
-                frontier_id,
-                url,
-                error,
-                retryable=True
-            )
-
-        self.active_requests -= 1
-        self.pages_processed += 1
+        finally:
+            self._release_slot()
 
 
 # ============================================================
-# 7. MAIN
+# 8. MAIN
 # ============================================================
 
 def main():
+    if not DB_CONFIG.get("password"):
+        raise SystemExit(
+            "DB_PASSWORD is not set. Configure it in the environment or .env."
+        )
+
+    if not os.getenv("USER_AGENT") and not CRAWLER_CONTACT:
+        logging.warning(
+            "No crawler contact configured. Set USER_AGENT (with a "
+            "contact URL/email) or CRAWLER_CONTACT in .env."
+        )
 
     settings = {
         "BOT_NAME": "my_research_crawler",
@@ -1140,7 +1611,7 @@ def main():
 
         "ROBOTSTXT_OBEY": True,
 
-        "CONCURRENT_REQUESTS": 4,
+        "CONCURRENT_REQUESTS": CONCURRENT_REQUESTS,
         "CONCURRENT_REQUESTS_PER_DOMAIN": 1,
 
         "DOWNLOAD_DELAY": 2,
@@ -1151,12 +1622,20 @@ def main():
         "AUTOTHROTTLE_MAX_DELAY": 60,
         "AUTOTHROTTLE_TARGET_CONCURRENCY": 1.0,
 
-        "RETRY_ENABLED": True,
-        "RETRY_TIMES": 2,
+        # Retries are owned by the PostgreSQL frontier (backoff,
+        # Retry-After, per-domain cooldown) to avoid nested retries.
+        "RETRY_ENABLED": False,
 
         "DOWNLOAD_TIMEOUT": 30,
         "DOWNLOAD_MAXSIZE": 5 * 1024 * 1024,
         "REDIRECT_MAX_TIMES": 5,
+
+        "DOWNLOADER_MIDDLEWARES": {
+            "scrapy.downloadermiddlewares.redirect.MetaRefreshMiddleware": None,
+            "scrapy.downloadermiddlewares.redirect.RedirectMiddleware": None,
+            ScopedMetaRefreshMiddleware: 580,
+            ScopedRedirectMiddleware: 600,
+        },
 
         "ITEM_PIPELINES": {
             PostgresPipeline: 300,
