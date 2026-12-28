@@ -1,5 +1,5 @@
-Scrapy>=2.13,<3.0
-psycopg[binary]>=3.2,<4.0
+Scrapy>=2.20,<3.0
+psycopg[binary,pool]>=3.2,<4.0
 beautifulsoup4>=4.12,<5.0
 python-dotenv>=1.0,<2.0
-scrapy-playwright>=0.0.45,<1.0
+scrapy-playwright>=0.0.48,<1.0
